@@ -51,17 +51,11 @@ def build():
         data = json.load(f)
 
     tiers = []
-    years = []
     for t in data["tiers"]:
         ttm = rank_rows(t["ttm_rank"], "ttm")
         lfy = rank_rows(t["lfy_rank"], "lfy")
         tiers.append({"key": t["key"], "label": t["label"], "count": t["count"],
                       "ttm": ttm, "lfy": lfy})
-        years += [int(r["fy"]) for r in lfy if r.get("fy")]
-    modal = max(set(years), key=years.count) if years else None
-
-    prev_hdr = f"{modal - 1}年股息率" if modal is not None else "前年股息率"
-    prev2_hdr = f"{modal - 2}年股息率" if modal is not None else "大前年股息率"
 
     payload = {
         "generated_at": data["generated_at"],
@@ -71,8 +65,6 @@ def build():
 
     html = HTML_TEMPLATE
     html = html.replace("/*__DATA__*/", json.dumps(payload, ensure_ascii=False))
-    html = html.replace("/*__PREV_HDR__*/", prev_hdr)
-    html = html.replace("/*__PREV2_HDR__*/", prev2_hdr)
     with open(OUT, "w", encoding="utf-8") as f:
         f.write(html)
     print(f"[html] 生成 {OUT}  分档数={len(tiers)}")
@@ -127,6 +119,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   .yld{font-weight:700;color:var(--brand)}
   .panel.alt .yld{color:var(--brand2)}
   .yld2{font-weight:600;color:#0f766e}
+  .yld .sub,.yld2 .sub{margin-left:4px}
   .sub{font-size:10px;color:var(--sub);font-weight:400;line-height:1.15}
   .note{width:100%;margin-top:28px;background:var(--card);border:1px solid var(--line);border-radius:10px;padding:clamp(12px,1.6vw,18px) clamp(14px,1.8vw,20px);font-size:clamp(12px,1.1vw,14px);color:#374151}
   .note h3{margin:0 0 8px;font-size:clamp(14px,1.4vw,16px)}
@@ -194,7 +187,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       <thead><tr>
         <th data-k="rank">排名</th><th data-k="name">名称</th><th data-k="code">代码</th>
         <th data-k="price">现价(¥)</th><th data-k="total_mv_yi">总市值(亿)</th>
-        <th data-k="dps">每股分红(元/股)</th><th data-k="div_count">分红次数</th><th data-k="yield">LFY股息率</th><th data-k="prev_yield" id="prevHdr">/*__PREV_HDR__*/</th><th data-k="prev2_yield" id="prev2Hdr">/*__PREV2_HDR__*/</th>
+        <th data-k="dps">每股分红(元/股)</th><th data-k="div_count">分红次数</th><th data-k="yield">LFY股息率</th><th data-k="prev_yield">前一年股息率</th><th data-k="prev2_yield">前两年股息率</th>
       </tr></thead>
       <tbody></tbody>
     </table>
@@ -209,7 +202,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       <li><b>送转调整</b>：历史每股现金分红按该笔分红除权日之后发生的送股/转增比例折算到当前股本口径，再除以当前价，避免股本扩张导致历史及 TTM 股息率虚高；送股/转增本身不计入现金分红。</li>
       <li><b>TTM</b>：以「除权日」落入近 12 个月窗口的现金分红之和。</li>
       <li><b>LFY</b>：最近一个完整财年的现金分红之和，按分红所属报告期（财年）统计。年度分红虽常在次年才实施/公告，仍计入其所属财年。</li>
-      <li><b>历史列（LFY 表）</b>：LFY 财年前一年、前两年的股息率，口径同 LFY（均已做送转调整），表头标注具体年份。</li>
+      <li><b>历史列（LFY 表）</b>：每行各自 LFY 财年前一年、前两年的股息率，口径同 LFY（均已做送转调整），各单元格单独标注所属财年。</li>
       <li><b>数据来源</b>：行情/市值来自腾讯自选股（WeStock / qt.gtimg.cn），历史分红来自巨潮资讯（cninfo）。快照数据，非投资建议。</li>
     </ul>
   </div>
@@ -233,6 +226,7 @@ function divCountOf(r, withFy){ return withFy ? r.lfy_div_count : r.ttm_div_coun
 function renderTable(tableId, rows, withFy){
   const tbody = document.querySelector(`#${tableId} tbody`);
   tbody.innerHTML = "";
+  const yTag = y => y ? `<span class="sub">${y}年</span>` : "";
   rows.forEach(r=>{
     const tr = document.createElement("tr");
     const fullName = (r.ex_tag||"") + (r.name||"");
@@ -244,9 +238,9 @@ function renderTable(tableId, rows, withFy){
       <td>${fmt(r.dps,3)}</td>
       <td class="cnt">${divCountOf(r, withFy)}</td>
       ${withFy
-        ? `<td class="yld">${fmt(r.yield,2)}%</td>
-           <td class="yld2">${fmt(r.prev_yield,2)}%</td>
-           <td class="yld2">${fmt(r.prev2_yield,2)}%</td>`
+        ? `<td class="yld">${fmt(r.yield,2)}%${yTag(r.fy)}</td>
+           <td class="yld2">${fmt(r.prev_yield,2)}%${yTag(r.prev_year)}</td>
+           <td class="yld2">${fmt(r.prev2_yield,2)}%${yTag(r.prev2_year)}</td>`
         : `<td class="yld">${fmt(r.yield,2)}%</td>`}`;
     tbody.appendChild(tr);
   });
