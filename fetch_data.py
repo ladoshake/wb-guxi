@@ -9,6 +9,7 @@ TTM 股息率完全由本地分红记录计算（每股分红合计 ÷ 现价 ×
 输出: data.json (供前端网页使用)。
 """
 import json
+import math
 import os
 import re
 import time
@@ -23,6 +24,7 @@ os.environ.setdefault("TQDM_DISABLE", "1")
 WORKDIR = "/Users/green/WorkBuddy/2026-07-11-16-35-47"
 OUT = f"{WORKDIR}/data.json"
 DIV_CACHE = f"{WORKDIR}/.div_cache.json"
+DIV_CACHE_VERSION = 2   # v2: 含送股/转增比例，用于把历史每股分红折算到当前股本口径
 TODAY = dt.date.today()
 TTM_START = TODAY - dt.timedelta(days=365)
 TIERS = [
@@ -216,6 +218,8 @@ def akshare_pool():
 
 def _iso_date(s):
     s = str(s or "").strip()
+    if s.lower() in ("nat", "nan", "none", "null"):
+        return ""
     if len(s) == 8 and s.isdigit():
         return f"{s[:4]}-{s[4:6]}-{s[6:]}"
     return s
@@ -236,17 +240,30 @@ def _fetch_one_div(code):
         df = ak.stock_dividend_cninfo(symbol=numeric)
         rows = []
         for _, row in df.iterrows():
-            try:
-                per10 = float(row.get("派息比例") or 0)
-            except Exception:
-                per10 = 0.0
-            if per10 <= 0:
+            def _num(col):
+                try:
+                    v = float(row.get(col) or 0)
+                except Exception:
+                    return 0.0
+                return v if math.isfinite(v) else 0.0
+            per10 = _num("派息比例")
+            song = max(0.0, _num("送股比例"))
+            zhuan = max(0.0, _num("转增比例"))
+            # 送股/转增按每10股比例扩大股本；同一次分红方案中送转与派息同一除权日
+            exp_factor = 1.0 + (song + zhuan) / 10.0
+            if per10 <= 0 and exp_factor <= 1.0:
                 continue
             ex_date = _iso_date(row.get("除权日"))
             report = str(row.get("报告时间") or "").strip()
             fy_match = re.search(r"(\d{4})", report)
             fy = f"{fy_match.group(1)}1231" if fy_match else ""
-            rows.append({"exDiviDate": ex_date, "reportEndDate": fy, "cashDiviRMB": round(per10, 4)})
+            rows.append({
+                "exDiviDate": ex_date,
+                "reportEndDate": fy,
+                "cashDiviRMB": round(per10, 4),
+                "bonusPer10": round(song + zhuan, 4),
+                "expFactor": round(exp_factor, 6),
+            })
         out["rows"] = rows
     except Exception as e:
         out["error"] = f"{type(e).__name__}: {e}"
@@ -266,14 +283,25 @@ def akshare_dividends(codes, workers=3, per_call_timeout=90):
     import json as _json
     from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutTimeout
 
-    # 读缓存
+    # 读缓存（带版本号，v1 旧缓存无送转信息，自动失效重抓）
     cache = {}
     if os.path.exists(DIV_CACHE):
         try:
             with open(DIV_CACHE, "r", encoding="utf-8") as f:
-                cache = _json.load(f) or {}
+                _c = _json.load(f) or {}
+            if (isinstance(_c, dict) and _c.get("version") == DIV_CACHE_VERSION
+                    and isinstance(_c.get("data"), dict)):
+                cache = _c["data"]
         except Exception:
             cache = {}
+
+    def _save_cache():
+        try:
+            with open(DIV_CACHE, "w", encoding="utf-8") as f:
+                _json.dump({"version": DIV_CACHE_VERSION, "data": cache}, f, ensure_ascii=False)
+        except Exception as e:
+            print(f"     [div-warn] 缓存写入失败: {e}")
+
     todo = [c for c in codes if c not in cache]
     print(f"     [div] 子进程池抓取 (workers={workers}, per-call timeout={per_call_timeout}s, 总数={len(codes)}, 缓存命中={len(codes)-len(todo)}, 待抓={len(todo)})")
 
@@ -338,24 +366,17 @@ def akshare_dividends(codes, workers=3, per_call_timeout=90):
                 if done % 50 == 0 or done == len(todo):
                     print(f"     [div] 已处理 {done}/{len(todo)}")
                     # 增量保存缓存
-                    try:
-                        with open(DIV_CACHE, "w", encoding="utf-8") as f:
-                            _json.dump(cache, f, ensure_ascii=False)
-                    except Exception as e:
-                        print(f"     [div-warn] 缓存写入失败: {e}")
+                    _save_cache()
         # 写最终缓存
-        try:
-            with open(DIV_CACHE, "w", encoding="utf-8") as f:
-                _json.dump(cache, f, ensure_ascii=False)
-        except Exception as e:
-            print(f"     [div-warn] 缓存写入失败: {e}")
+        _save_cache()
     return result
 
 
 # ------------------------- A股构建 -------------------------
 def _div_to_rows(divs):
     """A股分红记录 -> finalize_one 行格式。以 reportEndDate(财年) 归并；
-    cashDiviRMB 已是『元/10股』，故 per10 直接取该值。"""
+    同时输出 Cash(现金分红, 元/10股) 与 Split(送股/转增扩股倍数) 两类事件。
+    送转本身不产生现金，仅用于把历史每股现金分红折算到当前股本口径。"""
     rows = []
     for d in (divs or []):
         ex = d.get("exDiviDate", "")
@@ -368,9 +389,14 @@ def _div_to_rows(divs):
             per = float(d.get("cashDiviRMB") or 0)
         except Exception:
             per = 0.0
-        if per <= 0:
-            continue
-        rows.append({"ex_date": ex, "fy": fy, "per10": round(per, 4), "type": "Cash"})
+        if math.isfinite(per) and per > 0:
+            rows.append({"ex_date": ex, "fy": fy, "per10": round(per, 4), "type": "Cash"})
+        try:
+            factor = float(d.get("expFactor") or 0)
+        except Exception:
+            factor = 0.0
+        if math.isfinite(factor) and factor > 1.0:
+            rows.append({"ex_date": ex, "fy": fy, "factor": round(factor, 6), "type": "Split"})
     return rows
 
 
@@ -410,23 +436,50 @@ def build():
 
 # ------------------------- 通用：计算 TTM/LFY + 分档排名 -------------------------
 def finalize_one(code, name, price, mv_yi, rows):
-    """rows: [{ex_date, fy, per10(元/10股), type}]；A股按归属财年归并 LFY。"""
+    """rows: [{ex_date, fy, per10(元/10股), type=Cash} | {ex_date, type=Split, factor}]；
+    A股按归属财年归并 LFY。历史每股现金分红按该笔分红除权日之后发生的送股/转增
+    折算到当前股本口径，再与当前价计算股息率，避免送转导致历史/TTM 股息率虚高。"""
     def to_date(s):
         try:
             return dt.date.fromisoformat(s)
         except Exception:
             return None
-    ttm_rows = [x for x in rows if (lambda d: d and TTM_START <= d <= TODAY)(to_date(x.get("ex_date", "")))]
-    ttm_per10 = sum(x["per10"] for x in ttm_rows)
+
+    # 汇总送转扩股事件：同一除权日多次送转按复合倍数计
+    split_by_date = {}
+    for x in rows:
+        if x.get("type") != "Split":
+            continue
+        d = to_date(x.get("ex_date", ""))
+        f = x.get("factor") or 1.0
+        if d and d <= TODAY and f > 1.0:
+            split_by_date[d] = split_by_date.get(d, 1.0) * f
+    split_dates = sorted(split_by_date)
+
+    def adj_per10(x):
+        """把 ex_date 当期的名义每10股派息折算到当前股本口径。
+        除权日当天及之后发生的送转都会扩大股本、摊薄每股口径，故一并除回。"""
+        d = to_date(x.get("ex_date", ""))
+        if d is None:
+            return float(x["per10"])
+        factor = 1.0
+        for sd in split_dates:
+            if sd >= d:
+                factor *= split_by_date[sd]
+        return float(x["per10"]) / factor
+
+    cash_rows = [x for x in rows if x.get("type") == "Cash"]
+    ttm_rows = [x for x in cash_rows if (lambda d: d and TTM_START <= d <= TODAY)(to_date(x.get("ex_date", "")))]
+    ttm_per10 = sum(adj_per10(x) for x in ttm_rows)
     ttm_div_count = sum(1 for x in ttm_rows if x["per10"] > 0)
-    fy_years = sorted({x["fy"] for x in rows if isinstance(x.get("fy"), int)}, reverse=True)
+    fy_years = sorted({x["fy"] for x in cash_rows if isinstance(x.get("fy"), int)}, reverse=True)
     lfy_year = fy_years[0] if fy_years else ""
-    lfy_per10 = sum(x["per10"] for x in rows if x["fy"] == lfy_year) if isinstance(lfy_year, int) else 0.0
-    lfy_div_count = sum(1 for x in rows if x["fy"] == lfy_year and x["per10"] > 0) if isinstance(lfy_year, int) else 0
+    lfy_per10 = sum(adj_per10(x) for x in cash_rows if x["fy"] == lfy_year) if isinstance(lfy_year, int) else 0.0
+    lfy_div_count = sum(1 for x in cash_rows if x["fy"] == lfy_year and x["per10"] > 0) if isinstance(lfy_year, int) else 0
     prev_year = (lfy_year - 1) if isinstance(lfy_year, int) else ""
     prev2_year = (lfy_year - 2) if isinstance(lfy_year, int) else ""
-    prev_per10 = sum(x["per10"] for x in rows if x["fy"] == prev_year) if isinstance(lfy_year, int) else 0.0
-    prev2_per10 = sum(x["per10"] for x in rows if x["fy"] == prev2_year) if isinstance(lfy_year, int) else 0.0
+    prev_per10 = sum(adj_per10(x) for x in cash_rows if x["fy"] == prev_year) if isinstance(lfy_year, int) else 0.0
+    prev2_per10 = sum(adj_per10(x) for x in cash_rows if x["fy"] == prev2_year) if isinstance(lfy_year, int) else 0.0
     ttm_yield = _safe_yield(ttm_per10, price)
     lfy_yield = _safe_yield(lfy_per10, price)
     prev_yield = _safe_yield(prev_per10, price)
