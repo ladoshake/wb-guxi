@@ -27,6 +27,10 @@ DIV_CACHE = f"{WORKDIR}/.div_cache.json"
 DIV_CACHE_VERSION = 2   # v2: 含送股/转增比例，用于把历史每股分红折算到当前股本口径
 TODAY = dt.date.today()
 TTM_START = TODAY - dt.timedelta(days=365)
+# LFY 及历史两列刚性对应最近三个完整财年（A股财年截至12月31日）
+LFY_FY = TODAY.year - 1
+PREV_FY = LFY_FY - 1
+PREV2_FY = LFY_FY - 2
 TIERS = [
     ("gt1000", 1000.0, lambda mv: mv > 1000.0),
     ("mid500", 500.0, lambda mv: 500.0 < mv <= 1000.0),
@@ -437,8 +441,8 @@ def build():
 # ------------------------- 通用：计算 TTM/LFY + 分档排名 -------------------------
 def finalize_one(code, name, price, mv_yi, rows):
     """rows: [{ex_date, fy, per10(元/10股), type=Cash} | {ex_date, type=Split, factor}]；
-    A股按归属财年归并 LFY。历史每股现金分红按该笔分红除权日之后发生的送股/转增
-    折算到当前股本口径，再与当前价计算股息率，避免送转导致历史/TTM 股息率虚高。"""
+    LFY/prev/prev2 按固定财年(LFY_FY/PREV_FY/PREV2_FY)归并。历史每股现金分红按该笔分红
+    除权日之后发生的送股/转增折算到当前股本口径，再与当前价计算股息率。"""
     def to_date(s):
         try:
             return dt.date.fromisoformat(s)
@@ -472,14 +476,12 @@ def finalize_one(code, name, price, mv_yi, rows):
     ttm_rows = [x for x in cash_rows if (lambda d: d and TTM_START <= d <= TODAY)(to_date(x.get("ex_date", "")))]
     ttm_per10 = sum(adj_per10(x) for x in ttm_rows)
     ttm_div_count = sum(1 for x in ttm_rows if x["per10"] > 0)
-    fy_years = sorted({x["fy"] for x in cash_rows if isinstance(x.get("fy"), int)}, reverse=True)
-    lfy_year = fy_years[0] if fy_years else ""
-    lfy_per10 = sum(adj_per10(x) for x in cash_rows if x["fy"] == lfy_year) if isinstance(lfy_year, int) else 0.0
-    lfy_div_count = sum(1 for x in cash_rows if x["fy"] == lfy_year and x["per10"] > 0) if isinstance(lfy_year, int) else 0
-    prev_year = (lfy_year - 1) if isinstance(lfy_year, int) else ""
-    prev2_year = (lfy_year - 2) if isinstance(lfy_year, int) else ""
-    prev_per10 = sum(adj_per10(x) for x in cash_rows if x["fy"] == prev_year) if isinstance(lfy_year, int) else 0.0
-    prev2_per10 = sum(adj_per10(x) for x in cash_rows if x["fy"] == prev2_year) if isinstance(lfy_year, int) else 0.0
+    # 按固定财年口径统计：LFY=最近完整财年，prev/prev2=其前一年/前两年
+    lfy_year, prev_year, prev2_year = LFY_FY, PREV_FY, PREV2_FY
+    lfy_per10 = sum(adj_per10(x) for x in cash_rows if x["fy"] == lfy_year)
+    lfy_div_count = sum(1 for x in cash_rows if x["fy"] == lfy_year and x["per10"] > 0)
+    prev_per10 = sum(adj_per10(x) for x in cash_rows if x["fy"] == prev_year)
+    prev2_per10 = sum(adj_per10(x) for x in cash_rows if x["fy"] == prev2_year)
     ttm_yield = _safe_yield(ttm_per10, price)
     lfy_yield = _safe_yield(lfy_per10, price)
     prev_yield = _safe_yield(prev_per10, price)
