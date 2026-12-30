@@ -194,17 +194,32 @@ def akshare_pool():
     out = []
     sess = requests.Session()
     batch = 600
-    for i in range(0, len(codes), batch):
-        chunk = codes[i:i + batch]
+    def fetch_text(chunk, depth=0):
         gcodes = ",".join(f"{_a_prefix(c)}{c}" for c in chunk)
         url = f"http://qt.gtimg.cn/q={gcodes}"
-        try:
-            r = sess.get(url, timeout=60)
-            r.encoding = "gbk"
-            text = r.text
-        except Exception as e:
-            print(f"  [gtimg] 请求失败 batch {i}: {e}")
-            continue
+        last_error = ""
+        for attempt in range(3):
+            try:
+                r = sess.get(url, timeout=60)
+                r.encoding = "gbk"
+                text = r.text
+                if len(re.findall(r'v_\w+="', text)) == len(chunk):
+                    return text
+                last_error = f"响应不完整（期望 {len(chunk)} 只）"
+            except Exception as e:
+                last_error = str(e)
+            if attempt < 2:
+                time.sleep(1)
+        if len(chunk) > 1 and depth < 3:
+            mid = len(chunk) // 2
+            print(f"  [gtimg] 批次重试仍不完整，拆分重试（{len(chunk)}→{mid}/{len(chunk)-mid}）: {last_error}")
+            return fetch_text(chunk[:mid], depth + 1) + fetch_text(chunk[mid:], depth + 1)
+        print(f"  [gtimg] 请求失败: {last_error}")
+        return ""
+
+    for i in range(0, len(codes), batch):
+        chunk = codes[i:i + batch]
+        text = fetch_text(chunk)
         for m in re.finditer(r'v_(\w+)="([^"]*)"', text):
             key = m.group(1)
             fields = m.group(2).split("~")
